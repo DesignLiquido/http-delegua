@@ -1,0 +1,8 @@
+// Pacote `http`: acessos HTTP, escrito em Delégua.
+//
+// Ponto de entrada do pacote (veja pacoteca.jsonc). Uso:
+//
+//     importar tudo como http de "http"
+//
+// A interface segue a do pacote npm @designliquido/delegua-http, usado pelo delegua-node,
+// para que o mesmo programa funcione em todas as realizações.
