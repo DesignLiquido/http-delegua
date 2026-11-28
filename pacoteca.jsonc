@@ -8,7 +8,13 @@
   "realizacoes": ["node", "llvm"],
   "pontoDeEntrada": "fontes/http.delegua",
 
-  "dependencias": {},
+  "dependencias": {
+    "json": "^0.1.0"
+  },
 
-  "simbolos": []
+  "simbolos": [
+    { "tipo": "funcao", "nome": "novoClienteHttp", "tipoRetorno": "ClienteHttp", "argumentos": [{ "nome": "urlBase", "tipo": "texto" }, { "nome": "tempoMaximo", "tipo": "número" }, { "nome": "cabecalhos", "tipo": "dicionário" }], "documentacao": "Cliente HTTP com endereço base, tempo máximo (ms, padrão 5000) e cabeçalhos comuns." },
+    { "tipo": "classe", "nome": "ClienteHttp", "documentacao": "Cliente HTTP: requisicaoGet(sufixo, cabecalhos?), requisicaoPost(sufixo, corpo, cabecalhos?), requisicaoPut, requisicaoDelete, requisicaoPatch; devolvem RespostaHttp.", "argumentos": [{ "nome": "urlBase", "tipo": "texto" }, { "nome": "tempoMaximo", "tipo": "número" }, { "nome": "cabecalhos", "tipo": "dicionário" }] },
+    { "tipo": "classe", "nome": "RespostaHttp", "documentacao": "Resposta: codigoStatus, mensagemStatus, dados (JSON analisado ou texto) e cabecalhos.", "argumentos": [{ "nome": "codigoStatus", "tipo": "número" }, { "nome": "mensagemStatus", "tipo": "texto" }, { "nome": "dados", "tipo": "qualquer" }] }
+  ]
 }

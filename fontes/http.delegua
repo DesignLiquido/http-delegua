@@ -1,8 +1,669 @@
-// Pacote `http`: acessos HTTP, escrito em Delégua.
+// Pacote `http`: cliente HTTP, escrito em Delégua.
 //
 // Ponto de entrada do pacote (veja pacoteca.jsonc). Uso:
 //
 //     importar tudo como http de "http"
 //
-// A interface segue a do pacote npm @designliquido/delegua-http, usado pelo delegua-node,
-// para que o mesmo programa funcione em todas as realizações.
+//     var cliente = http.novoClienteHttp("https://api.exemplo.com", 5000)
+//     var resposta = cliente.requisicaoGet("/usuarios/1")
+//     escreva(resposta.codigoStatus, resposta.dados["nome"])
+//
+// A interface segue a do pacote npm @designliquido/delegua-http, usado pelo delegua-node
+// (novoClienteHttp, ClienteHttp com requisicaoGet/Post/Put/Delete/Patch e RespostaHttp), que
+// usa o axios. Como no axios: corpos que são dicionários ou vetores vão como JSON, respostas
+// em JSON são analisadas, redirecionamentos são seguidos (até 5) e códigos fora de 2xx lançam
+// erro ("Request failed with status code 404").
+//
+// Endereços http:// são acessados diretamente pelo módulo `rede`, em Delégua; https:// usa o
+// programa `curl` (Delégua não tem TLS).
+importar tudo como rede de "rede"
+importar tudo como processo de "processo"
+importar tudo como json de "json"
+
+var MAXIMO_REDIRECIONAMENTOS = 5
+var MAXIMO_BYTES_RESPOSTA = 104857600
+
+// ── Utilitários ──
+
+funcao ehTexto(valor) {
+    se valor == nulo {
+        retorna falso
+    }
+    var tipoValor = tipo de valor
+    retorna tipoValor == "texto"
+}
+
+funcao ehDicionario(valor) {
+    se valor == nulo {
+        retorna falso
+    }
+    var tipoValor = tipo de valor
+    retorna tipoValor == "dicionário" ou tipoValor == "dicionario"
+}
+
+funcao ehVetor(valor) {
+    se valor == nulo {
+        retorna falso
+    }
+    var tipoValor = tipo de valor
+    retorna tipoValor == "vetor" ou tipoValor == "tupla" ou texto(tipoValor).terminaCom("[]")
+}
+
+funcao iniciaCom(trecho, prefixo) {
+    se trecho.tamanho() < prefixo.tamanho() {
+        retorna falso
+    }
+    retorna trecho.subtexto(0, prefixo.tamanho()) == prefixo
+}
+
+funcao valorHexadecimal(caractere) {
+    retorna "0123456789abcdef".encontrar(caractere.minusculo())
+}
+
+// Tamanho em bytes (UTF-8) de um texto: cada "%XX" da codificação de URL é um byte.
+funcao tamanhoEmBytes(valor) {
+    var codificado = rede.codificarComponenteUrl(valor)
+    var bytes = 0
+    var i = 0
+    enquanto i < codificado.tamanho() {
+        se codificado[i] == "%" {
+            i = i + 3
+        } senao {
+            i = i + 1
+        }
+        bytes = bytes + 1
+    }
+    retorna bytes
+}
+
+funcao bytesDoCaractere(caractere) {
+    retorna tamanhoEmBytes(caractere)
+}
+
+// Caracteres de um byte mais comuns (o resto tem o tamanho calculado por tamanhoEmBytes).
+var ASCII_IMPRIMIVEL = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\r\n\t"
+
+funcao textoDeInteiro(numeroInteiro) {
+    se numeroInteiro < 1 {
+        retorna "0"
+    }
+    var digitos = "0123456789"
+    var resultado = ""
+    var restante = numeroInteiro
+    enquanto restante >= 1 {
+        var algarismo = restante % 10
+        resultado = digitos[algarismo] + resultado
+        restante = (restante - algarismo) / 10
+    }
+    retorna resultado
+}
+
+// ── Endereços ──
+
+// Junta o endereço base e o sufixo como o axios: um sufixo absoluto (com esquema) é usado
+// como está; senão, base e sufixo são unidos por uma única barra.
+funcao montarUrl(urlBase, sufixoUrl) {
+    var sufixo = texto(sufixoUrl)
+    se posicaoDoEsquema(sufixo) > 0 ou iniciaCom(sufixo, "//") {
+        retorna sufixo
+    }
+    var base = texto(urlBase)
+    se sufixo == "" {
+        retorna base
+    }
+    se base == "" {
+        retorna sufixo
+    }
+    // Como o axios: até duas barras no fim da base, todas no início do sufixo.
+    var removidas = 0
+    enquanto removidas < 2 e base.tamanho() > 0 e base[base.tamanho() - 1] == "/" {
+        base = base.subtexto(0, base.tamanho() - 1)
+        removidas = removidas + 1
+    }
+    enquanto sufixo.tamanho() > 0 e sufixo[0] == "/" {
+        sufixo = sufixo.subtexto(1, sufixo.tamanho())
+    }
+    retorna base + "/" + sufixo
+}
+
+// Posição do "://" de um endereço com esquema (como "http://"), ou -1.
+funcao posicaoDoEsquema(endereco) {
+    var posicao = endereco.encontrar("://")
+    se posicao <= 0 {
+        retorna -1
+    }
+    var letras = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-."
+    var i = 0
+    enquanto i < posicao {
+        se letras.encontrar(endereco[i]) < 0 {
+            retorna -1
+        }
+        i = i + 1
+    }
+    retorna posicao
+}
+
+// { "esquema", "host", "porta", "caminho" } de um endereço http:// ou https://.
+funcao analisarUrl(endereco) {
+    var posicaoEsquema = posicaoDoEsquema(endereco)
+    se posicaoEsquema < 0 {
+        falhar "Endereço inválido (esperado http:// ou https://): " + texto(endereco)
+    }
+    var esquema = endereco.subtexto(0, posicaoEsquema).minusculo()
+    se esquema != "http" e esquema != "https" {
+        falhar "Esquema não suportado: " + esquema
+    }
+    var resto = endereco.subtexto(posicaoEsquema + 3, endereco.tamanho())
+    var fimAutoridade = resto.tamanho()
+    var i = 0
+    enquanto i < resto.tamanho() {
+        se resto[i] == "/" ou resto[i] == "?" ou resto[i] == "#" {
+            fimAutoridade = i
+            sustar
+        }
+        i = i + 1
+    }
+    var autoridade = resto.subtexto(0, fimAutoridade)
+    var caminho = resto.subtexto(fimAutoridade, resto.tamanho())
+    var cerquilha = caminho.encontrar("#")
+    se cerquilha >= 0 {
+        caminho = caminho.subtexto(0, cerquilha)
+    }
+    se caminho == "" ou caminho[0] == "?" {
+        caminho = "/" + caminho
+    }
+    var arroba = autoridade.encontrar("@")
+    se arroba >= 0 {
+        autoridade = autoridade.subtexto(arroba + 1, autoridade.tamanho())
+    }
+    var host = autoridade
+    var porta = 80
+    se esquema == "https" {
+        porta = 443
+    }
+    var doisPontos = autoridade.encontrar(":")
+    se doisPontos >= 0 {
+        host = autoridade.subtexto(0, doisPontos)
+        var textoPorta = autoridade.subtexto(doisPontos + 1, autoridade.tamanho())
+        se textoPorta != "" {
+            porta = numero(textoPorta)
+        }
+    }
+    se host == "" {
+        falhar "Endereço sem host: " + texto(endereco)
+    }
+    var partes = { "esquema": esquema, "host": host, "porta": porta, "caminho": caminho }
+    retorna partes
+}
+
+// Endereço do redirecionamento (Location), absoluto ou relativo ao endereço atual.
+funcao resolverRedirecionamento(enderecoAtual, destino) {
+    se posicaoDoEsquema(destino) > 0 {
+        retorna destino
+    }
+    var atual = analisarUrl(enderecoAtual)
+    var origem = atual["esquema"] + "://" + atual["host"]
+    se (atual["esquema"] == "http" e atual["porta"] != 80) ou (atual["esquema"] == "https" e atual["porta"] != 443) {
+        origem = origem + ":" + textoDeInteiro(atual["porta"])
+    }
+    se iniciaCom(destino, "//") {
+        retorna atual["esquema"] + ":" + destino
+    }
+    se iniciaCom(destino, "/") {
+        retorna origem + destino
+    }
+    var caminho = atual["caminho"]
+    var interrogacao = caminho.encontrar("?")
+    se interrogacao >= 0 {
+        caminho = caminho.subtexto(0, interrogacao)
+    }
+    var ultimaBarra = 0
+    var i = 0
+    enquanto i < caminho.tamanho() {
+        se caminho[i] == "/" {
+            ultimaBarra = i
+        }
+        i = i + 1
+    }
+    retorna origem + caminho.subtexto(0, ultimaBarra + 1) + destino
+}
+
+// ── Cabeçalhos e corpo ──
+
+// Novo dicionário com os cabeçalhos de `destino` e, por cima, os de `origem` (um cabeçalho
+// de mesmo nome, sem diferenciar maiúsculas, é substituído).
+funcao copiarCabecalhos(origem, destino) {
+    var resultado = {}
+    var novos = []
+    se ehDicionario(origem) {
+        novos = origem.chaves()
+    }
+    var existentes = destino.chaves()
+    var i = 0
+    enquanto i < existentes.tamanho() {
+        var substituido = falso
+        var j = 0
+        enquanto j < novos.tamanho() {
+            se texto(novos[j]).minusculo() == existentes[i].minusculo() {
+                substituido = verdadeiro
+            }
+            j = j + 1
+        }
+        se nao substituido {
+            resultado[existentes[i]] = destino[existentes[i]]
+        }
+        i = i + 1
+    }
+    var k = 0
+    enquanto k < novos.tamanho() {
+        resultado[novos[k]] = texto(origem[novos[k]])
+        k = k + 1
+    }
+    retorna resultado
+}
+
+funcao temCabecalho(cabecalhos, nome) {
+    var chaves = cabecalhos.chaves()
+    var i = 0
+    enquanto i < chaves.tamanho() {
+        se chaves[i].minusculo() == nome.minusculo() {
+            retorna verdadeiro
+        }
+        i = i + 1
+    }
+    retorna falso
+}
+
+// { "texto": corpo serializado (nulo sem corpo), "tipo": Content-Type padrão }.
+funcao serializarCorpo(corpo) {
+    se corpo == nulo {
+        var semCorpo = { "texto": nulo, "tipo": "" }
+        retorna semCorpo
+    }
+    se ehDicionario(corpo) ou ehVetor(corpo) {
+        var comoJson = { "texto": json.objetoParaTextoJson(corpo), "tipo": "application/json" }
+        retorna comoJson
+    }
+    se ehTexto(corpo) {
+        var comoTexto = { "texto": corpo, "tipo": "application/x-www-form-urlencoded" }
+        retorna comoTexto
+    }
+    var outro = { "texto": texto(corpo), "tipo": "application/json" }
+    retorna outro
+}
+
+// Dados da resposta como o axios: JSON analisado quando possível; senão, o texto.
+funcao dadosDaResposta(corpo) {
+    se corpo == nulo ou corpo == "" {
+        retorna ""
+    }
+    tente {
+        var analisado = json.textoParaJson(corpo)
+        retorna analisado
+    } pegue (erro) {
+        retorna corpo
+    }
+}
+
+// ── Respostas brutas ──
+
+// Corpo com codificação "chunked" decodificado (tamanhos em bytes).
+funcao decodificarPedacos(corpo) {
+    var resultado = ""
+    var posicao = 0
+    enquanto posicao < corpo.tamanho() {
+        var fimLinha = posicao
+        enquanto fimLinha < corpo.tamanho() e corpo[fimLinha] != "\r" e corpo[fimLinha] != "\n" {
+            fimLinha = fimLinha + 1
+        }
+        var linhaTamanho = corpo.subtexto(posicao, fimLinha)
+        var pontoEVirgula = linhaTamanho.encontrar(";")
+        se pontoEVirgula >= 0 {
+            linhaTamanho = linhaTamanho.subtexto(0, pontoEVirgula)
+        }
+        linhaTamanho = linhaTamanho.aparar()
+        var tamanhoPedaco = 0
+        var i = 0
+        enquanto i < linhaTamanho.tamanho() {
+            var digito = valorHexadecimal(linhaTamanho[i])
+            se digito < 0 {
+                falhar "Resposta HTTP inválida: tamanho de pedaço '" + linhaTamanho + "'"
+            }
+            tamanhoPedaco = tamanhoPedaco * 16 + digito
+            i = i + 1
+        }
+        posicao = fimLinha
+        se posicao < corpo.tamanho() e corpo[posicao] == "\r" {
+            posicao = posicao + 1
+        }
+        se posicao < corpo.tamanho() e corpo[posicao] == "\n" {
+            posicao = posicao + 1
+        }
+        se tamanhoPedaco == 0 {
+            sustar
+        }
+        // Avança `tamanhoPedaco` bytes, caractere a caractere.
+        var inicio = posicao
+        var bytes = 0
+        enquanto bytes < tamanhoPedaco e posicao < corpo.tamanho() {
+            var caractere = corpo[posicao]
+            se ASCII_IMPRIMIVEL.encontrar(caractere) >= 0 {
+                bytes = bytes + 1
+            } senao {
+                bytes = bytes + bytesDoCaractere(caractere)
+            }
+            posicao = posicao + 1
+        }
+        resultado = resultado + corpo.subtexto(inicio, posicao)
+        se posicao < corpo.tamanho() e corpo[posicao] == "\r" {
+            posicao = posicao + 1
+        }
+        se posicao < corpo.tamanho() e corpo[posicao] == "\n" {
+            posicao = posicao + 1
+        }
+    }
+    retorna resultado
+}
+
+// { "codigo", "mensagem", "cabecalhos" (nomes em minúsculas), "corpo" } de uma resposta HTTP
+// completa (linha de status, cabeçalhos e corpo). Respostas 1xx antes da final são ignoradas.
+// `decodificar` aplica a codificação "chunked" (o curl já a remove).
+funcao analisarRespostaBruta(bruta, decodificar = verdadeiro) {
+    var restante = texto(bruta)
+    enquanto verdadeiro {
+        var fimCabecalho = restante.encontrar("\r\n\r\n")
+        var separador = 4
+        se fimCabecalho < 0 {
+            fimCabecalho = restante.encontrar("\n\n")
+            separador = 2
+        }
+        se fimCabecalho < 0 {
+            fimCabecalho = restante.tamanho()
+            separador = 0
+        }
+        var cabecalho = restante.subtexto(0, fimCabecalho)
+        var corpo = restante.subtexto(fimCabecalho + separador, restante.tamanho())
+        var linhas = cabecalho.dividir("\n")
+        var linhaStatus = linhas[0].aparar()
+        se nao iniciaCom(linhaStatus, "HTTP/") {
+            falhar "Resposta HTTP inválida: " + linhaStatus
+        }
+        var partes = linhaStatus.dividir(" ")
+        se partes.tamanho() < 2 {
+            falhar "Resposta HTTP inválida: " + linhaStatus
+        }
+        var codigo = numero(partes[1])
+        se codigo >= 100 e codigo < 200 e codigo != 101 e iniciaCom(corpo, "HTTP/") {
+            restante = corpo
+            continua
+        }
+        var mensagem = ""
+        se partes.tamanho() > 2 {
+            var palavras = []
+            var k = 2
+            enquanto k < partes.tamanho() {
+                palavras.adicionar(partes[k])
+                k = k + 1
+            }
+            mensagem = palavras.juntar(" ").aparar()
+        }
+        var cabecalhos = {}
+        var j = 1
+        enquanto j < linhas.tamanho() {
+            var linha = linhas[j].aparar()
+            var doisPontos = linha.encontrar(":")
+            se doisPontos > 0 {
+                var nome = linha.subtexto(0, doisPontos).aparar().minusculo()
+                var valor = linha.subtexto(doisPontos + 1, linha.tamanho()).aparar()
+                se cabecalhos.contem(nome) {
+                    cabecalhos[nome] = cabecalhos[nome] + ", " + valor
+                } senao {
+                    cabecalhos[nome] = valor
+                }
+            }
+            j = j + 1
+        }
+        se decodificar e cabecalhos.contem("transfer-encoding") e cabecalhos["transfer-encoding"].minusculo().encontrar("chunked") >= 0 {
+            corpo = decodificarPedacos(corpo)
+        }
+        var resposta = { "codigo": codigo, "mensagem": mensagem, "cabecalhos": cabecalhos, "corpo": corpo }
+        retorna resposta
+    }
+}
+
+// ── Transportes ──
+
+funcao mensagemDeTempo(tempoMaximo) {
+    retorna "timeout of " + textoDeInteiro(tempoMaximo) + "ms exceeded"
+}
+
+// Texto da requisição HTTP/1.1 (com Host, Connection: close e Content-Length).
+funcao montarRequisicao(pedido, partes) {
+    var hostCabecalho = partes["host"]
+    se (partes["esquema"] == "http" e partes["porta"] != 80) ou (partes["esquema"] == "https" e partes["porta"] != 443) {
+        hostCabecalho = hostCabecalho + ":" + textoDeInteiro(partes["porta"])
+    }
+    var linhas = [pedido["metodo"] + " " + partes["caminho"] + " HTTP/1.1", "Host: " + hostCabecalho]
+    var cabecalhos = pedido["cabecalhos"]
+    var nomes = cabecalhos.chaves()
+    var i = 0
+    enquanto i < nomes.tamanho() {
+        var nome = nomes[i]
+        se nome.minusculo() != "host" e nome.minusculo() != "connection" e nome.minusculo() != "content-length" {
+            linhas.adicionar(nome + ": " + cabecalhos[nome])
+        }
+        i = i + 1
+    }
+    linhas.adicionar("Connection: close")
+    var corpo = pedido["corpo"]
+    se corpo != nulo {
+        linhas.adicionar("Content-Length: " + textoDeInteiro(tamanhoEmBytes(corpo)))
+    } senao se pedido["metodo"] == "POST" ou pedido["metodo"] == "PUT" ou pedido["metodo"] == "PATCH" {
+        linhas.adicionar("Content-Length: 0")
+    }
+    var requisicao = linhas.juntar("\r\n") + "\r\n\r\n"
+    se corpo != nulo {
+        requisicao = requisicao + corpo
+    }
+    retorna requisicao
+}
+
+// http:// pelo módulo `rede`: envia a requisição e lê a resposta até a conexão fechar.
+funcao transporteRede(pedido, partes) {
+    var tempoMaximo = pedido["tempoMaximo"]
+    var conexao = rede.conectar(partes["host"], partes["porta"], tempoMaximo)
+    se conexao == nulo {
+        var erroConexao = texto(rede.ultimoErro())
+        se erroConexao.minusculo().encontrar("tempo") >= 0 {
+            falhar mensagemDeTempo(tempoMaximo)
+        }
+        falhar "Falha ao conectar a " + partes["host"] + ":" + textoDeInteiro(partes["porta"]) + ": " + erroConexao
+    }
+    se nao rede.escrever(conexao, montarRequisicao(pedido, partes)) {
+        var erroEscrita = texto(rede.ultimoErro())
+        rede.fechar(conexao)
+        falhar "Falha ao enviar a requisição: " + erroEscrita
+    }
+    var bruta = rede.lerAte(conexao, "", MAXIMO_BYTES_RESPOSTA, tempoMaximo)
+    rede.fechar(conexao)
+    se bruta == nulo {
+        var erroLeitura = texto(rede.ultimoErro())
+        se erroLeitura.minusculo().encontrar("tempo") >= 0 {
+            falhar mensagemDeTempo(tempoMaximo)
+        }
+        falhar "Falha ao ler a resposta: " + erroLeitura
+    }
+    retorna analisarRespostaBruta(bruta, verdadeiro)
+}
+
+// https:// pelo programa `curl`.
+funcao transporteCurl(pedido, endereco) {
+    var segundos = (pedido["tempoMaximo"] + 999) / 1000
+    segundos = segundos - segundos % 1
+    se segundos < 1 {
+        segundos = 1
+    }
+    var argumentos = ["-s", "-S", "-i", "--http1.1", "-X", pedido["metodo"], "--max-time", textoDeInteiro(segundos)]
+    var cabecalhos = pedido["cabecalhos"]
+    var nomes = cabecalhos.chaves()
+    var i = 0
+    enquanto i < nomes.tamanho() {
+        argumentos.adicionar("-H")
+        argumentos.adicionar(nomes[i] + ": " + cabecalhos[nomes[i]])
+        i = i + 1
+    }
+    se pedido["corpo"] != nulo {
+        argumentos.adicionar("--data-binary")
+        argumentos.adicionar(pedido["corpo"])
+    }
+    argumentos.adicionar(endereco)
+    var saida = processo.executarCapturando("curl", argumentos)
+    var codigoSaida = processo.ultimoCodigoSaida()
+    se codigoSaida == 28 {
+        falhar mensagemDeTempo(pedido["tempoMaximo"])
+    }
+    se saida == nulo ou codigoSaida != 0 ou nao iniciaCom(texto(saida), "HTTP/") {
+        falhar "Falha na requisição a " + endereco + " (curl terminou com código " + texto(codigoSaida) + ")"
+    }
+    retorna analisarRespostaBruta(saida, falso)
+}
+
+// Transporte padrão: { "metodo", "url", "cabecalhos", "corpo", "tempoMaximo" } →
+// { "codigo", "mensagem", "cabecalhos", "corpo" }.
+funcao transportePadrao(pedido) {
+    var partes = analisarUrl(pedido["url"])
+    se partes["esquema"] == "https" {
+        retorna transporteCurl(pedido, pedido["url"])
+    }
+    retorna transporteRede(pedido, partes)
+}
+
+// ── Classes da interface do delegua-http ──
+
+// Resposta de uma requisição. `cabecalhos` (nomes em minúsculas) é um campo a mais em relação
+// ao delegua-http.
+classe RespostaHttp {
+    codigoStatus: número
+    mensagemStatus: texto
+    dados: qualquer
+    cabecalhos: dicionário
+
+    construtor(codigoStatus, mensagemStatus, dados, cabecalhos = nulo) {
+        isto.codigoStatus = codigoStatus
+        isto.mensagemStatus = mensagemStatus
+        isto.dados = dados
+        se cabecalhos == nulo {
+            var vazio = {}
+            isto.cabecalhos = vazio
+        } senao {
+            isto.cabecalhos = cabecalhos
+        }
+    }
+}
+
+funcao valorDoSufixo(sufixoUrl) {
+    // Compatibilidade com o delegua-http, que aceita { "nome", "valor" }.
+    se ehDicionario(sufixoUrl) e sufixoUrl.contem("valor") {
+        retorna texto(sufixoUrl["valor"])
+    }
+    se sufixoUrl == nulo {
+        retorna ""
+    }
+    retorna texto(sufixoUrl)
+}
+
+funcao metodoAposRedirecionamento(metodo, codigo) {
+    se codigo == 303 e metodo != "HEAD" {
+        retorna "GET"
+    }
+    se (codigo == 301 ou codigo == 302) e metodo == "POST" {
+        retorna "GET"
+    }
+    retorna metodo
+}
+
+// Cliente HTTP com endereço base, tempo máximo (ms) e cabeçalhos comuns. O campo
+// `transporte` pode receber uma função(pedido) para substituir a rede (útil em testes).
+classe ClienteHttp {
+    urlBase: texto
+    tempoMaximo: número
+    cabecalhos: dicionário
+    transporte: qualquer
+
+    construtor(urlBase = "", tempoMaximo = 5000, cabecalhos = nulo) {
+        isto.urlBase = texto(urlBase)
+        isto.tempoMaximo = tempoMaximo
+        var copia = {}
+        isto.cabecalhos = copiarCabecalhos(cabecalhos, copia)
+        isto.transporte = nulo
+    }
+
+    enviar(pedido) {
+        se isto.transporte == nulo {
+            retorna transportePadrao(pedido)
+        }
+        var transporteDefinido = isto.transporte
+        retorna transporteDefinido(pedido)
+    }
+
+    requisitar(metodo, sufixoUrl, corpo, cabecalhosRequisicao) {
+        var cabecalhos = { "Accept": "application/json, text/plain, */*", "User-Agent": "delegua-http" }
+        cabecalhos = copiarCabecalhos(isto.cabecalhos, cabecalhos)
+        cabecalhos = copiarCabecalhos(cabecalhosRequisicao, cabecalhos)
+        var serializado = serializarCorpo(corpo)
+        var corpoTexto = serializado["texto"]
+        se corpoTexto != nulo e nao temCabecalho(cabecalhos, "content-type") {
+            cabecalhos["Content-Type"] = serializado["tipo"]
+        }
+        var endereco = montarUrl(isto.urlBase, valorDoSufixo(sufixoUrl))
+        var metodoAtual = metodo
+        var redirecionamentos = 0
+        enquanto verdadeiro {
+            var pedido = { "metodo": metodoAtual, "url": endereco, "cabecalhos": cabecalhos, "corpo": corpoTexto, "tempoMaximo": isto.tempoMaximo }
+            var resposta: dicionário = isto.enviar(pedido)
+            var codigo = resposta["codigo"]
+            var cabecalhosResposta = resposta["cabecalhos"]
+            var redireciona = codigo == 301 ou codigo == 302 ou codigo == 303 ou codigo == 307 ou codigo == 308
+            se redireciona e cabecalhosResposta.contem("location") e redirecionamentos < MAXIMO_REDIRECIONAMENTOS {
+                endereco = resolverRedirecionamento(endereco, cabecalhosResposta["location"])
+                var novoMetodo = metodoAposRedirecionamento(metodoAtual, codigo)
+                se novoMetodo != metodoAtual {
+                    corpoTexto = nulo
+                }
+                metodoAtual = novoMetodo
+                redirecionamentos = redirecionamentos + 1
+                continua
+            }
+            se codigo < 200 ou codigo >= 300 {
+                falhar "Request failed with status code " + textoDeInteiro(codigo)
+            }
+            retorna RespostaHttp(codigo, resposta["mensagem"], dadosDaResposta(resposta["corpo"]), cabecalhosResposta)
+        }
+    }
+
+    requisicaoGet(sufixoUrl, cabecalhos = nulo) {
+        retorna isto.requisitar("GET", sufixoUrl, nulo, cabecalhos)
+    }
+
+    requisicaoPost(sufixoUrl, corpo = nulo, cabecalhos = nulo) {
+        retorna isto.requisitar("POST", sufixoUrl, corpo, cabecalhos)
+    }
+
+    requisicaoPut(sufixoUrl, corpo = nulo, cabecalhos = nulo) {
+        retorna isto.requisitar("PUT", sufixoUrl, corpo, cabecalhos)
+    }
+
+    requisicaoDelete(sufixoUrl, cabecalhos = nulo) {
+        retorna isto.requisitar("DELETE", sufixoUrl, nulo, cabecalhos)
+    }
+
+    requisicaoPatch(sufixoUrl, corpo = nulo, cabecalhos = nulo) {
+        retorna isto.requisitar("PATCH", sufixoUrl, corpo, cabecalhos)
+    }
+}
+
+// Cliente HTTP: endereço base (como "https://api.exemplo.com"), tempo máximo de cada
+// requisição em milissegundos (5000) e cabeçalhos enviados em todas as requisições.
+funcao novoClienteHttp(urlBase = "", tempoMaximo = 5000, cabecalhos = nulo) {
+    retorna ClienteHttp(urlBase, tempoMaximo, cabecalhos)
+}

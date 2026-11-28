@@ -1,0 +1,167 @@
+importar { grupo, teste, afirmar } de "testes"
+importar tudo como http de "../fontes/http.delegua"
+
+// Transporte falso: guarda os pedidos e devolve as respostas dadas, em ordem.
+classe TransporteFalso {
+    pedidos: vetor
+    respostas: vetor
+
+    construtor(respostas) {
+        var vazio = []
+        isto.pedidos = vazio
+        isto.respostas = respostas
+    }
+
+    funcaoDeEnvio() {
+        var transporte = isto
+        retorna funcao(pedido) {
+            transporte.pedidos.adicionar(pedido)
+            var resposta = transporte.respostas[transporte.pedidos.tamanho() - 1]
+            retorna resposta
+        }
+    }
+}
+
+funcao mensagemDoErro(erro) {
+    var tipoErro = tipo de erro
+    se tipoErro == "texto" {
+        retorna erro
+    }
+    retorna texto(erro.mensagem)
+}
+
+funcao respostaFalsa(codigo, mensagem, cabecalhos, corpo) {
+    var resposta = { "codigo": codigo, "mensagem": mensagem, "cabecalhos": cabecalhos, "corpo": corpo }
+    retorna resposta
+}
+
+funcao clienteFalso(urlBase, respostas, cabecalhos) {
+    var transporte = TransporteFalso(respostas)
+    var cliente = http.novoClienteHttp(urlBase, 2000, cabecalhos)
+    cliente.transporte = transporte.funcaoDeEnvio()
+    var par = [cliente, transporte]
+    retorna par
+}
+
+grupo("Endereços", funcao() {
+    teste("montar endereço como o axios", funcao() {
+        afirmar.igual("https://api.exemplo.com/usuarios", http.montarUrl("https://api.exemplo.com", "/usuarios"))
+        afirmar.igual("https://api.exemplo.com/usuarios", http.montarUrl("https://api.exemplo.com/", "usuarios"))
+        afirmar.igual("https://api.exemplo.com/v1/a?b=1", http.montarUrl("https://api.exemplo.com/v1//", "/a?b=1"))
+        afirmar.igual("//cdn.exemplo.com/x", http.montarUrl("https://api.exemplo.com", "//cdn.exemplo.com/x"))
+        afirmar.igual("https://api.exemplo.com", http.montarUrl("https://api.exemplo.com", ""))
+        afirmar.igual("http://outro.com/x", http.montarUrl("https://api.exemplo.com", "http://outro.com/x"))
+        afirmar.igual("/so-sufixo", http.montarUrl("", "/so-sufixo"))
+    })
+
+    teste("analisar endereço e redirecionamentos", funcao() {
+        var partes = http.analisarUrl("http://localhost:8080/a/b?c=1#d")
+        afirmar.igual("http", partes["esquema"])
+        afirmar.igual("localhost", partes["host"])
+        afirmar.igual(8080, partes["porta"])
+        afirmar.igual("/a/b?c=1", partes["caminho"])
+        afirmar.igual(443, http.analisarUrl("https://exemplo.com")["porta"])
+        afirmar.igual("/?q=1", http.analisarUrl("http://exemplo.com?q=1")["caminho"])
+        afirmar.erro(funcao() { http.analisarUrl("ftp://exemplo.com") })
+        afirmar.erro(funcao() { http.analisarUrl("exemplo.com") })
+        afirmar.igual("http://h:81/novo", http.resolverRedirecionamento("http://h:81/a/b", "/novo"))
+        afirmar.igual("http://h:81/a/c", http.resolverRedirecionamento("http://h:81/a/b?x", "c"))
+        afirmar.igual("https://outro/x", http.resolverRedirecionamento("http://h/a", "https://outro/x"))
+    })
+})
+
+grupo("Respostas brutas", funcao() {
+    teste("status, cabeçalhos e corpo", funcao() {
+        var resposta = http.analisarRespostaBruta("HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nX-A: 1\r\nx-a: 2\r\n\r\nnada aqui")
+        afirmar.igual(404, resposta["codigo"])
+        afirmar.igual("Not Found", resposta["mensagem"])
+        afirmar.igual("text/plain", resposta["cabecalhos"]["content-type"])
+        afirmar.igual("1, 2", resposta["cabecalhos"]["x-a"])
+        afirmar.igual("nada aqui", resposta["corpo"])
+        afirmar.erro(funcao() { http.analisarRespostaBruta("lixo") })
+    })
+
+    teste("corpo em pedaços e respostas 100", funcao() {
+        var resposta = http.analisarRespostaBruta("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n6;ext=1\r\npédia\r\n0\r\n\r\n")
+        afirmar.igual(200, resposta["codigo"])
+        afirmar.igual("Wikipédia", resposta["corpo"])
+        var semDecodificar = http.analisarRespostaBruta("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nWikipédia", falso)
+        afirmar.igual("Wikipédia", semDecodificar["corpo"])
+        afirmar.igual(6, http.tamanhoEmBytes("ação"))
+    })
+})
+
+grupo("Cliente", funcao() {
+    teste("GET com JSON e cabeçalhos", funcao() {
+        var par = clienteFalso("http://api.local/v1", [respostaFalsa(200, "OK", { "content-type": "application/json" }, "{\"nome\": \"Ana\", \"idades\": [30]}")], { "Authorization": "Bearer x" })
+        var cliente = par[0]
+        var transporte = par[1]
+        var resposta = cliente.requisicaoGet("/usuarios/1", { "X-Pedido": "7" })
+        afirmar.igual(200, resposta.codigoStatus)
+        afirmar.igual("OK", resposta.mensagemStatus)
+        afirmar.igual("Ana", resposta.dados["nome"])
+        afirmar.igual(30, resposta.dados["idades"][0])
+        afirmar.igual("application/json", resposta.cabecalhos["content-type"])
+        var pedido = transporte.pedidos[0]
+        afirmar.igual("GET", pedido["metodo"])
+        afirmar.igual("http://api.local/v1/usuarios/1", pedido["url"])
+        afirmar.igual("Bearer x", pedido["cabecalhos"]["Authorization"])
+        afirmar.igual("7", pedido["cabecalhos"]["X-Pedido"])
+        afirmar.nulo(pedido["corpo"])
+        afirmar.igual(2000, pedido["tempoMaximo"])
+    })
+
+    teste("POST, PUT e PATCH com corpo", funcao() {
+        var respostas = [respostaFalsa(201, "Created", {}, "criado"), respostaFalsa(200, "OK", {}, ""), respostaFalsa(200, "OK", {}, "[1, 2]")]
+        var par = clienteFalso("http://api.local", respostas, nulo)
+        var cliente = par[0]
+        var transporte = par[1]
+        var criado = cliente.requisicaoPost("/itens", { "nome": "caneta" })
+        afirmar.igual(201, criado.codigoStatus)
+        afirmar.igual("criado", criado.dados)
+        afirmar.igual("{\"nome\":\"caneta\"}", transporte.pedidos[0]["corpo"])
+        afirmar.igual("application/json", transporte.pedidos[0]["cabecalhos"]["Content-Type"])
+        var atualizado = cliente.requisicaoPut("/itens/1", "a=1&b=2", { "content-type": "text/plain" })
+        afirmar.igual("", atualizado.dados)
+        afirmar.igual("a=1&b=2", transporte.pedidos[1]["corpo"])
+        afirmar.igual("text/plain", transporte.pedidos[1]["cabecalhos"]["content-type"])
+        afirmar.falso(transporte.pedidos[1]["cabecalhos"].contem("Content-Type"))
+        var parcial = cliente.requisicaoPatch("/itens/1", [1, 2])
+        afirmar.igual(2, parcial.dados[1])
+        afirmar.igual("PATCH", transporte.pedidos[2]["metodo"])
+    })
+
+    teste("DELETE, erros e redirecionamentos", funcao() {
+        var respostas = [respostaFalsa(302, "Found", { "location": "/novo" }, ""), respostaFalsa(204, "No Content", {}, ""), respostaFalsa(404, "Not Found", {}, "")]
+        var par = clienteFalso("http://api.local", respostas, nulo)
+        var cliente = par[0]
+        var transporte = par[1]
+        var redirecionado = cliente.requisicaoPost("/antigo", { "a": 1 })
+        afirmar.igual(204, redirecionado.codigoStatus)
+        afirmar.igual("http://api.local/novo", transporte.pedidos[1]["url"])
+        afirmar.igual("GET", transporte.pedidos[1]["metodo"])
+        afirmar.nulo(transporte.pedidos[1]["corpo"])
+        tente {
+            cliente.requisicaoDelete("/itens/9")
+            afirmar.verdadeiro(falso)
+        } pegue (erro) {
+            afirmar.igual("Request failed with status code 404", mensagemDoErro(erro))
+        }
+        afirmar.igual("DELETE", transporte.pedidos[2]["metodo"])
+        var argumento = { "nome": "sufixoUrl", "valor": "/compat" }
+        var compativel = clienteFalso("http://api.local", [respostaFalsa(200, "OK", {}, "ok")], nulo)
+        compativel[0].requisicaoGet(argumento)
+        afirmar.igual("http://api.local/compat", compativel[1].pedidos[0]["url"])
+    })
+
+    teste("requisição HTTP montada", funcao() {
+        var partes = http.analisarUrl("http://localhost:8080/api?x=1")
+        var pedido = { "metodo": "POST", "url": "http://localhost:8080/api?x=1", "cabecalhos": { "Accept": "*/*" }, "corpo": "ação", "tempoMaximo": 1000 }
+        afirmar.igual("POST /api?x=1 HTTP/1.1\r\nHost: localhost:8080\r\nAccept: */*\r\nConnection: close\r\nContent-Length: 6\r\n\r\nação", http.montarRequisicao(pedido, partes))
+    })
+
+    teste("conexão recusada", funcao() {
+        var cliente = http.novoClienteHttp("http://127.0.0.1:1", 1000)
+        afirmar.erro(funcao() { cliente.requisicaoGet("/") })
+    })
+})
