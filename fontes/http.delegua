@@ -1,8 +1,6 @@
 // Pacote `http`: cliente HTTP, escrito em Delégua.
 //
-// Ponto de entrada do pacote (veja pacoteca.jsonc). Uso:
-//
-//     importar tudo como http de "http"
+// Ponto de entrada do pacote (veja pacoteca.jsonc). Exemplo com o pacote "http":
 //
 //     var cliente = http.novoClienteHttp("https://api.exemplo.com", 5000)
 //     var resposta = cliente.requisicaoGet("/usuarios/1")
