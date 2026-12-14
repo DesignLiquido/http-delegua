@@ -2,7 +2,7 @@
   // Nome usado na declaração 'importar': importar tudo como http de "http"
   "nome": "http",
   "descricao": "Acessos HTTP, escrito em Delégua.",
-  "versao": "0.1.0",
+  "versao": "0.1.1",
 
   // Pacote puramente em Delégua: o mesmo código serve a todas as realizações.
   "realizacoes": ["node", "llvm"],
